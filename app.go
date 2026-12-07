@@ -354,6 +354,10 @@ type Config struct { //nolint:govet // Aligning the struct fields is not necessa
 
 	// CompressedFileSuffixes adds suffix to the original file name and
 	// tries saving the resulting compressed file under the new file name.
+	// Only the gzip, br and zstd keys are allowed; missing or empty entries
+	// fall back to the defaults. Any other key, a suffix that is only
+	// whitespace or contains a path separator or "..", or two suffixes that
+	// are equal case-insensitively make New panic.
 	//
 	// Default: map[string]string{"gzip": ".fiber.gz", "br": ".fiber.br", "zstd": ".fiber.zst"}
 	CompressedFileSuffixes map[string]string `json:"compressed_file_suffixes"`
@@ -732,6 +736,45 @@ func asFiberError(err error) (*Error, bool) {
 	return target, matched
 }
 
+// normalizeCompressedFileSuffixes fills the suffixes fasthttp needs from
+// Fiber's defaults and validates the configured ones. fasthttp silently
+// replaces a map that misses gzip, br or zstd, or repeats a suffix, with its
+// global defaults, which turns a partial configuration into a no-op.
+func normalizeCompressedFileSuffixes(configured map[string]string) (map[string]string, error) {
+	suffixes := map[string]string{
+		"gzip": ".fiber.gz",
+		"br":   ".fiber.br",
+		"zstd": ".fiber.zst",
+	}
+	for encoding, suffix := range configured {
+		if _, ok := suffixes[encoding]; !ok {
+			return nil, fmt.Errorf("fiber: CompressedFileSuffixes key %q is not supported; fasthttp reads only the gzip, br and zstd suffixes", encoding)
+		}
+		if suffix == "" {
+			continue
+		}
+		suffix = utils.TrimSpace(suffix)
+		if suffix == "" {
+			return nil, fmt.Errorf("fiber: CompressedFileSuffixes[%q] is only whitespace", encoding)
+		}
+		if strings.ContainsAny(suffix, "/\\") || strings.Contains(suffix, "..") {
+			return nil, fmt.Errorf("fiber: CompressedFileSuffixes[%q] is %q; a suffix must not contain a path separator or \"..\"", encoding, suffix)
+		}
+		suffixes[encoding] = suffix
+	}
+	encodings := []string{"gzip", "br", "zstd"}
+	for i, first := range encodings {
+		for _, second := range encodings[i+1:] {
+			// strings.EqualFold, not a lowercased map key: the suffixes may
+			// differ outside ASCII, and utils.ToLower folds ASCII only.
+			if strings.EqualFold(suffixes[first], suffixes[second]) {
+				return nil, fmt.Errorf("fiber: CompressedFileSuffixes for %q and %q are both %q; the gzip, br and zstd suffixes must be different", first, second, suffixes[second])
+			}
+		}
+	}
+	return suffixes, nil
+}
+
 // New creates a new Fiber named instance.
 //
 //	app := fiber.New()
@@ -798,13 +841,11 @@ func New(config ...Config) *App {
 	if app.config.WriteBufferSize <= 0 {
 		app.config.WriteBufferSize = DefaultWriteBufferSize
 	}
-	if app.config.CompressedFileSuffixes == nil {
-		app.config.CompressedFileSuffixes = map[string]string{
-			"gzip": ".fiber.gz",
-			"br":   ".fiber.br",
-			"zstd": ".fiber.zst",
-		}
+	suffixes, err := normalizeCompressedFileSuffixes(app.config.CompressedFileSuffixes)
+	if err != nil {
+		panic(err)
 	}
+	app.config.CompressedFileSuffixes = suffixes
 
 	if app.config.Immutable {
 		app.toString = toStringImmutable
@@ -1930,7 +1971,9 @@ func (app *App) answerRefusedRequest(fctx *fasthttp.RequestCtx, err error) {
 		// A 405 must carry Allow (RFC 9110 §15.5.6).
 		c.Set(HeaderAllow, getOnlyAllow)
 	case errors.Is(err, fasthttp.ErrUnsupportedRequestMethod):
-		err = ErrNotImplemented
+		// A method that is not a token makes the request line malformed (RFC 9112 §3).
+		// The parser's message quotes the request, so the answer leaves it out.
+		err = ErrBadRequest
 	case hasMessagePrefix(err, unsupportedTransferCodingMarker):
 		// An unknown transfer coding is a 501, not a 400 (RFC 9112 §6.1).
 		err = ErrNotImplemented
