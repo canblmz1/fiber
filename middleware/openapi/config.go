@@ -8,16 +8,13 @@ import (
 	"strings"
 
 	"github.com/gofiber/fiber/v3"
-	"github.com/gofiber/fiber/v3/internal/deepcopy"
-	"github.com/gofiber/fiber/v3/internal/schemautil"
+	"github.com/gofiber/fiber/v3/middleware/openapi/internal/deepcopy"
+	"github.com/gofiber/fiber/v3/middleware/openapi/internal/schemautil"
 	"github.com/gofiber/utils/v2"
 )
 
-const (
-	versionOpenAPI30 = "3.0.0"
-	versionOpenAPI31 = "3.1.0"
-	versionOpenAPI32 = "3.2.0"
-)
+// versionOpenAPI31 is the OpenAPIVersion used when Config leaves it empty.
+const versionOpenAPI31 = "3.1.0"
 
 // Contact holds contact information for the exposed API.
 type Contact struct {

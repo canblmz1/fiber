@@ -9,7 +9,7 @@ import (
 	"strings"
 
 	"github.com/gofiber/fiber/v3"
-	"github.com/gofiber/fiber/v3/internal/schemautil"
+	"github.com/gofiber/fiber/v3/middleware/openapi/internal/schemautil"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
 )
 

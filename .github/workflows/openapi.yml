@@ -13,8 +13,6 @@ on:
       - main
     paths:
       - "middleware/openapi/**"
-      - "internal/deepcopy/**"
-      - "internal/schemautil/**"
       - "openapi.go"
       - "app.go"
       - "app_names.go"
@@ -32,8 +30,6 @@ on:
   pull_request:
     paths:
       - "middleware/openapi/**"
-      - "internal/deepcopy/**"
-      - "internal/schemautil/**"
       - "openapi.go"
       - "app.go"
       - "app_names.go"

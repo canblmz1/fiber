@@ -1,4 +1,4 @@
-// Package schemautil holds the JSON Schema rules the root package and the openapi middleware share.
+// Package schemautil holds the JSON Schema helpers the openapi middleware uses to read loosely typed schemas.
 package schemautil
 
 import (
