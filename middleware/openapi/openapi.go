@@ -333,14 +333,6 @@ func prefixSegmentBounds(pattern string) (minSegments, maxSegments int, dynamic 
 	return minSegments, maxSegments, dynamic
 }
 
-func countPathSegments(requestPath string) int {
-	trimmed := utils.Trim(requestPath, '/')
-	if trimmed == "" {
-		return 0
-	}
-	return strings.Count(trimmed, "/") + 1
-}
-
 func pathPrefixSegments(requestPath string, n int) (string, bool) {
 	if n <= 0 {
 		return "", true

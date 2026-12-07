@@ -1806,7 +1806,7 @@ func Test_buildServers_Internal(t *testing.T) {
 	t.Parallel()
 	serversFor := func(cfg *Config) []Server { return buildServers(cfg, newDialect(cfg.OpenAPIVersion)) }
 	servers := serversFor(&Config{
-		OpenAPIVersion: versionOpenAPI32, Servers: []Server{{URL: ""}, {URL: "https://x", Name: "n"}},
+		OpenAPIVersion: "3.2.0", Servers: []Server{{URL: ""}, {URL: "https://x", Name: "n"}},
 	})
 	require.Len(t, servers, 1)
 	require.Equal(t, "n", servers[0].Name)
@@ -2105,6 +2105,15 @@ func Test_OpenAPI_ConditionalRequests(t *testing.T) {
 	require.Equal(t, before, tag(), "an unchanged document keeps its tag")
 	app.Get("/more", omOK)
 	require.NotEqual(t, before, tag())
+}
+
+// countPathSegments counts the segments of requestPath, for legacyResolveDynamicMountPrefix.
+func countPathSegments(requestPath string) int {
+	trimmed := utils.Trim(requestPath, '/')
+	if trimmed == "" {
+		return 0
+	}
+	return strings.Count(trimmed, "/") + 1
 }
 
 // legacyResolveDynamicMountPrefix is the original split-by-split search, kept to check the linear version.
