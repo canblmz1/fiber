@@ -358,7 +358,7 @@ type Config struct {
 	// DisableValidationResponses stops documenting the 400 a configured StructValidator makes possible. Optional. Default: false
 	DisableValidationResponses bool
 
-	// DisableRateLimitHeaders stops documenting limiter headers sent on every response (the 429 stays). Optional. Default: false
+	// DisableRateLimitHeaders stops documenting the limiter headers on 2xx responses and Retry-After on the 429 (the 429 stays). Optional. Default: false
 	DisableRateLimitHeaders bool
 
 	// DisableGroupTags stops tagging untagged routes with their group's name. Optional. Default: false

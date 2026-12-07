@@ -19,6 +19,13 @@ func SchemaOf(v any) map[string]any
 func Doc(route any) *RouteDoc
 func OperationOf(route *fiber.Route) *Operation
 func Typed[Req, Res any](router fiber.Router, method, path string, handler func(c fiber.Ctx, req *Req) (*Res, error), options ...TypedOption) *RouteDoc
+func WithStatus(status int) TypedOption
+func WithMiddleware(handlers ...any) TypedOption
+func OneOf(models ...any) map[string]any
+func AnyOf(models ...any) map[string]any
+func AllOf(models ...any) map[string]any
+func WithDiscriminator(schema map[string]any, property string, mapping map[string]any) map[string]any
+func (l ParamLocation) Normalize() ParamLocation
 ```
 
 ## Examples
@@ -101,6 +108,11 @@ the document-level (default) requirement applied to every operation:
 ```go
 app.Use(openapi.New(openapi.Config{
     SecuritySchemes: map[string]any{
+        "apiKey": map[string]any{
+            "type": "apiKey",
+            "in":   "header",
+            "name": "X-API-Key",
+        },
         "bearerAuth": map[string]any{
             "type":         "http",
             "scheme":       "bearer",
@@ -171,7 +183,9 @@ Swagger UI's authorization code flow opens a popup that must land on a page of
 your origin. Set `OAuth2RedirectPath` and the middleware serves that page and
 points Swagger UI at it; register the same path as the redirect URI at your
 identity provider. The page has one inline script, which a strict policy can
-allow with `openapi.OAuth2RedirectScriptCSPSource`.
+allow with `openapi.OAuth2RedirectScriptCSPSource`. The page is served only
+with Swagger UI: `OAuth2RedirectPath` is ignored for Redoc, Scalar or
+`DisableUI`.
 
 ### Offline and air-gapped deployments
 
@@ -280,8 +294,9 @@ host in its `servers`.
 Wrap a route's registration in `openapi.Doc` and chain the documentation helpers
 on the `*openapi.RouteDoc` it returns. `Doc` takes the result of any
 registration — `app.Get(...)`, `group.Post(...)`, `app.Domain(...).Put(...)` or
-`app.RouteChain(...).Get(...)` — and panics on any other value. Passed the `App`
-or a `Group` itself, it documents that router's latest registration. Every
+`app.RouteChain(...).Get(...)` — and panics on any other value. Passed a `Group`
+itself, it documents that group's latest registration; passed the `App`, the
+app's latest registration through any router, a group's included. Every
 helper returns the same `*RouteDoc`, so they chain:
 
 ```go
@@ -336,10 +351,14 @@ What the model gives you:
 - **Constraints**: `validate` tags become schema constraints; see
   [Validate rules](#validate-rules).
 - **Parameters**: `Params` reads the same `query`, `header`, `cookie` and `uri`
-  tags that `Bind` does, and skips fields tagged for another location. A field
-  is required when a `validate` rule or the `required` option of its tag
-  (`query:"page,required"`) makes `Bind` reject a request without it. An
-  explicit `Parameter` of the same name overrides the model.
+  tags that `Bind` does, and skips fields tagged for another location. An
+  untagged field is documented under its Go name, as `Bind` matches it by that
+  name; `Typed` documents tagged fields only (see
+  [Typed routes](#typed-routes)). A field is required when a `validate` rule or
+  the `required` option of its tag (`query:"page,required"`) makes `Bind` reject
+  a request without it. An explicit `Parameter` of the same name overrides the
+  model. `Params` panics on a model that is not a struct, and on the
+  `querystring` location.
 - **Media types**: `DefaultConsumes` and `DefaultProduces` unless passed
   explicitly. Form media types read `form` tags and XML ones `xml` tags; a
   struct used for several gets one component each (`_form`, `_xml`).
@@ -357,8 +376,11 @@ Any helper that takes a schema accepts a Go value in its place, so
 `Parameter("filter", openapi.ParamInQuery, false, ListFilter{}, "")` works too.
 The location argument of `Parameter`, `ParameterWithExample` and `Params` is an
 `openapi.ParamLocation`: `ParamInPath`, `ParamInQuery`, `ParamInHeader`,
-`ParamInCookie` or `ParamInQuerystring`. A constant such as `"query"` converts on
-its own, but a plain `string` variable needs `openapi.ParamLocation(s)`. For full
+`ParamInCookie` or, for `Parameter`, `ParameterWithExample` and `AddParameter`
+only, `ParamInQuerystring` (3.2); `Params` panics on it. A constant such as
+`"query"` converts on its own, but a plain `string` variable needs
+`openapi.ParamLocation(s)`; `ParamLocation.Normalize` returns the lowercase,
+trimmed form the helpers compare. For full
 control, `Summary`, `Description`, `RequestBody`, `Parameter`, `Response`,
 `Tags`, `Deprecated`, `Produces` and `Consumes` remain, and the `*WithExample`
 helpers attach schemas and examples (including `$ref`) explicitly:
@@ -370,19 +392,19 @@ openapi.Doc(app.Post("/users", createUser)).
     RequestBodyWithExample(
         "User payload", true,
         nil, "#/components/schemas/User",
-        map[string]any{"name": "alice"},
+        nil, // example: Examples wins when both are set
         map[string]any{"sample": map[string]any{"name": "bob"}},
         fiber.MIMEApplicationJSON,
     ).
     ParameterWithExample(
         "trace-id", "header", true, nil, "",
-        "Tracing identifier", "abc-123", map[string]any{"sample": "xyz-789"},
+        "Tracing identifier", "abc-123", nil,
     ).
     ResponseWithExample(
         fiber.StatusCreated, "Created",
-        nil, "#/components/schemas/UserResponse",
-        map[string]any{"id": 1},
-        map[string]any{"sample": map[string]any{"id": 2}},
+        nil, "#/components/schemas/User",
+        nil,
+        map[string]any{"sample": map[string]any{"name": "alice"}},
         fiber.MIMEApplicationJSON,
     ).
     Tags("users", "admin").
@@ -391,10 +413,13 @@ openapi.Doc(app.Post("/users", createUser)).
 
 Every entry of an `examples` map must be an Example Object in the document. An
 entry that already is one (`summary`, `description`, `value`, `externalValue` or a
-`$ref`) is used as it is; any other value, such as `"xyz-789"` or
-`{"name": "bob"}` above, is wrapped as the `value` of one.
+`$ref`) is used as it is; any other value, such as `{"name": "bob"}` above, is
+wrapped as the `value` of one. A helper given both an `example` and an
+`examples` map writes only `examples`, as OpenAPI allows one of the two.
 
-Expanding that operation in the UI shows where each helper lands:
+Expanding a similar operation in the UI, one that also documents a `Location`
+header with [`ResponseHeader`](#response-headers), shows where each helper
+lands:
 
 ![An expanded operation in Swagger UI showing the request body example, the response schema and the documented Location response header](./img/openapi-operation-detail.png)
 
@@ -569,14 +594,16 @@ openapi.Doc(app.Get("/users", listUsers)).
 
 `OperationExternalDocs` sets the operation's `externalDocs` and panics on an
 empty URL, which the External Documentation Object requires, and
-`OperationExtension` shallow-merges any other operation-object fields (such as
-`servers`, `callbacks` or `x-*` extensions) without clobbering generated keys:
+`OperationExtension` shallow-merges any other operation-object fields (usually
+`x-*` extensions) without clobbering generated keys: a key the generator already
+wrote, such as the `servers` of a `Domain` route, wins. Use `OperationServer`
+and `Callback` (below) for servers and callbacks:
 
 ```go
 openapi.Doc(app.Get("/users", listUsers)).
     OperationExternalDocs("More info", "https://docs.example.com/list-users").
     OperationExtension(map[string]any{
-        "servers": []any{map[string]any{"url": "https://users.example.com"}},
+        "x-rate-limit-tier": "standard",
     })
 ```
 
@@ -588,21 +615,22 @@ takes its request as a struct, returns its response as a struct, and the route i
 documented from the two types.
 
 ```go
-type GetUser struct {
+type UpdateUser struct {
     ID     int    `uri:"id"`
     Expand string `query:"expand"`
     Token  string `header:"X-Token"`
     Name   string `json:"name" validate:"required"` // a body field
 }
 
-openapi.Typed(app, fiber.MethodPost, "/users/:id", func(c fiber.Ctx, req *GetUser) (*User, error) {
-    return loadUser(req)
-}, openapi.WithStatus(fiber.StatusCreated)).Summary("Update a user")
+openapi.Typed(app, fiber.MethodPut, "/users/:id", func(c fiber.Ctx, req *UpdateUser) (*User, error) {
+    return updateUser(req)
+}).Summary("Update a user")
 ```
 
 The route documents the fields tagged `uri`, `query`, `header` and `cookie` as
-parameters, the others as the request body (not for `GET`, `HEAD`, `TRACE`,
-`OPTIONS` and `CONNECT`), and `*User` as the success response. The body is
+parameters, the others as the request body, and `*User` as the success
+response. A `GET`, `HEAD`, `TRACE`, `OPTIONS` or `CONNECT` route never binds or
+documents a body, whatever `DocumentGetBodies` says. The body is
 documented as JSON, or as a form or XML body when only `form` or `xml` tags
 bind it (a field tagged `json:"-" form:"name"` is a form field).
 
@@ -612,7 +640,9 @@ bind it (a field tagged `json:"-" form:"name"` is a form field).
   a cookie or a query parameter. Each source is decoded with only its own
   fields, so a key named after a field of another source, such as `ID` in the
   JSON body for a `uri:"id"` field, is ignored rather than rejected. A request
-  that does not bind or validate gets a `400`.
+  that does not bind or validate gets a `400`, except where the binder returns a
+  `*fiber.Error` of its own, such as the `422` for a body whose `Content-Type`
+  it cannot decode.
 - **Response**: written as JSON with the status from `WithStatus` (`200` by
   default). `Empty` as the response type answers with no body (`204` by default).
 - **Options**: `WithMiddleware` runs handlers before the typed one. `Typed`
@@ -670,9 +700,12 @@ What the helpers of `openapi.Doc` record is stored on the route as an
 `openapi.Operation` (with the fields `Summary`, `Description`, `Consumes`,
 `Produces`, `Responses`, `RequestBody`, `Parameters`, `ParameterModels`, `Tags`,
 `Security`, `ExternalDocs`, `OperationExtensions`, `Callbacks`, `Servers`,
-`OperationID`, `Deprecated` and `Hidden`). `openapi.OperationOf(route)` returns
-it, or `nil` for a route that was never documented. The `Operation` is shared
-with every copy of the route, so read it but do not modify it. A `Filter` can
+`OperationID`, `Deprecated` and `Hidden`; `RequestBody` is a
+`*openapi.RouteRequestBody` and `ParameterModels` holds the
+`openapi.RouteParameterModel` entries `Params` adds).
+`openapi.OperationOf(route)` returns it, or `nil` for a route that was never
+documented. The `Operation` is shared with every copy of the route, so read it
+but do not modify it. A `Filter` can
 use it to build a document from the tags a route was given:
 
 ```go
@@ -712,7 +745,9 @@ YAML is not generated; convert the JSON with a tool of your choice.
 `info` object (`New` panics on a key that does not start with `x-`). For anything
 else, `Transform` receives the finished document as a generic map before it is
 encoded; change it in place, or return an error to fail the request. It runs on
-a fresh copy for every build and numbers arrive as `json.Number`.
+a fresh copy for every build and numbers arrive as `json.Number`. A failed build
+is cached like a successful one: every request fails with the same error, and
+`Transform` does not run again, until the route table changes.
 
 ```go
 app.Use(openapi.New(openapi.Config{
@@ -750,7 +785,9 @@ app.Use(openapi.New(openapi.Config{
 An entry applies to the routes under `PathPrefix`, at a segment boundary. What
 a route declares itself wins, and with several entries the first one that sets
 something wins: a parameter counts as set by its name and location, so a later
-entry's `X-Tenant` header does not replace an earlier one's. `ErrorSchema` also fills a declared `4xx` or `5xx` response that
+entry's `X-Tenant` header does not replace an earlier one's. `Security` applies
+only to a route that sets none and that no recognized authentication middleware
+covers. `ErrorSchema` also fills a declared `4xx` or `5xx` response that
 documents no body.
 
 ### Path item fields
@@ -795,8 +832,8 @@ openapi.Doc(app.Query("/search", searchHandler)).
     RequestBody("Search criteria", true, fiber.MIMEApplicationJSON)
 ```
 
-When `OpenAPIVersion` is `3.0.0` or `3.1.0`, `QUERY` routes are omitted from the
-spec because those versions cannot represent the operation.
+When `OpenAPIVersion` is a `3.0.x` or `3.1.x` release, `QUERY` routes are
+omitted from the spec because those versions cannot represent the operation.
 
 ### Custom HTTP methods (OpenAPI 3.2)
 
@@ -831,8 +868,8 @@ must name another tag of `Tags`; `New` panics otherwise.
 
 ### OpenAPI 3.2 document fields
 
-3.2 adds a few typed fields the middleware emits when `OpenAPIVersion` is
-`"3.2.0"` (and `License.Identifier` for 3.1+):
+3.2 adds a few typed fields the middleware emits when `OpenAPIVersion` is a
+`3.2.x` release (and `License.Identifier` for 3.1+):
 
 ```go
 app.Use(openapi.New(openapi.Config{
@@ -866,8 +903,8 @@ openapi.Doc(app.Get("/report", reportHandler)).
 ```
 
 `querystring` parameters are dropped from the document when `OpenAPIVersion` is
-below `"3.2.0"`, where the location does not exist. In 3.2 an operation keeps a
-single `querystring` parameter and no `query` ones; see
+a `3.0.x` or `3.1.x` release, where the location does not exist. In 3.2 an
+operation keeps a single `querystring` parameter and no `query` ones; see
 [Paths and parameters](#paths-and-parameters).
 
 Other 3.2 additions, such as the device-authorization flow and
@@ -886,6 +923,12 @@ than a malformed spec served in production:
 | `Parameter*`, `AddParameter` | the name is empty, `In` is not `path`/`query`/`header`/`cookie`/`querystring`, or `Content` holds more than one media type |
 | `Response*`, `ResponseHeader`, `ResponseLink`, `ResponseContent` | the status is outside 100–599 (`0` is allowed and means `default`) |
 | `ResponseHeader`, `ResponseLink` | the header or link name is empty |
+| `RequestBodyContent`, `ResponseContent` | two media types are the same once trimmed (`"application/json"` and `" application/json"`) |
+| `Params` | the model is not a struct, or the location is not `path`/`query`/`header`/`cookie` |
+| `OperationID` | the id is empty |
+| `OperationExternalDocs` | the URL is empty |
+| `Callback` | the name is empty, or the callback holds no expression |
+| `OperationServer` | the server has no non-empty `url` string |
 
 Passing an empty string to `Consumes`/`Produces` is not an error: it clears the
 route's media type.
@@ -922,8 +965,9 @@ Anything a route sets explicitly wins over what is described here.
   request body the route's `Consumes`, then `DefaultConsumes`. A status without
   a body (`1xx`, `204`, `205`, `304`) gets no content, and a request body is
   never invented. `DisableDefaultMediaTypes` turns the defaults off.
-- **`operationId`**: `OperationID`, else the route's `Name` (characters other
-  than letters, digits, `_`, `-` and `.` become `_`), else the method and path
+- **`operationId`**: `OperationID`, else the route's `Name` (each run of
+  characters other than ASCII letters, digits, `_`, `-` and `.` becomes one `_`,
+  and a leading digit gets an `op_` prefix), else the method and path
   (`GET /users/{id}` → `getUsersId`). A duplicate gets a numeric suffix.
 - **Validation errors**: with a `StructValidator` configured, a route that
   declares a body or parameters gets a `400`. `DisableValidationResponses`
@@ -936,24 +980,24 @@ Anything a route sets explicitly wins over what is described here.
 Fiber middleware among a route's handlers, or registered with `Use` ahead of it
 on a prefix that covers its path, documents itself:
 
-| Middleware | Adds to the operation |
-|:-----------|:----------------------|
-| `keyauth`, `gofiber/contrib/v3/jwt` | a `bearerAuth` requirement and scheme, and a `401` with `WWW-Authenticate` |
-| `basicauth` | a `basicAuth` requirement and scheme, and a `401` with `WWW-Authenticate` |
-| `csrf` | a required `X-Csrf-Token` header and a `403`, on unsafe methods |
-| `limiter` | the `X-RateLimit-*` headers on `2xx` responses, and a `429` with `Retry-After` |
-| `requestid` | the `X-Request-ID` response header |
-| `etag` | an `ETag` header on the `200`, and a `304` on `GET` and `HEAD` |
-| `cache` | the `X-Cache` response header |
-| `idempotency` | an optional `X-Idempotency-Key` header, on unsafe methods |
-| `session` | an optional `session_id` cookie and the `Set-Cookie` response header |
-| `responsetime` | the `X-Response-Time` response header |
-| `cors` | the `Access-Control-Allow-Origin` response header |
-| `compress` | the `Content-Encoding` response header |
-| `timeout` | a `503` |
-| `recover` | a `500` |
-| `earlydata` | a `425 Too Early`, on unsafe methods |
-| `healthcheck` | its `200` and `503` answers, as the handler of a route |
+| Middleware | `InferMiddleware` name | Adds to the operation |
+|:-----------|:-----------------------|:----------------------|
+| `keyauth`, `gofiber/contrib/v3/jwt` | `MiddlewareKeyAuth`, `MiddlewareJWT` | a `bearerAuth` requirement and scheme, and a `401` with `WWW-Authenticate` |
+| `basicauth` | `MiddlewareBasicAuth` | a `basicAuth` requirement and scheme, and a `401` with `WWW-Authenticate` |
+| `csrf` | `MiddlewareCSRF` | a required `X-Csrf-Token` header and a `403`, on unsafe methods |
+| `limiter` | `MiddlewareLimiter` | the `X-RateLimit-*` headers on `2xx` responses, and a `429` with `Retry-After` (`DisableRateLimitHeaders` drops the headers, `Retry-After` included, and keeps the `429`) |
+| `requestid` | `MiddlewareRequestID` | the `X-Request-ID` response header |
+| `etag` | `MiddlewareETag` | an `ETag` header on the `200`, and a `304` on `GET` and `HEAD` |
+| `cache` | `MiddlewareCache` | the `X-Cache` response header |
+| `idempotency` | `MiddlewareIdempotency` | an optional `X-Idempotency-Key` header, on unsafe methods |
+| `session` | `MiddlewareSession` | an optional `session_id` cookie and the `Set-Cookie` response header |
+| `responsetime` | `MiddlewareResponseTime` | the `X-Response-Time` response header |
+| `cors` | `MiddlewareCORS` | the `Access-Control-Allow-Origin` response header |
+| `compress` | `MiddlewareCompress` | the `Content-Encoding` response header |
+| `timeout` | `MiddlewareTimeout` | a `503` |
+| `recover` | `MiddlewareRecover` | a `500` |
+| `earlydata` | `MiddlewareEarlyData` | a `425 Too Early`, on unsafe methods |
+| `healthcheck` | `MiddlewareHealthcheck` | its `200` and `503` answers, as the handler of a route |
 
 - **Custom names**: a middleware's configuration cannot be read from its
   handler. If yours differs from the defaults above, repeat it in the config:
@@ -965,7 +1009,8 @@ on a prefix that covers its path, documents itself:
 - **Skipped routes**: a middleware's own `Next` function is not visible, so a
   recognized middleware is documented as always applying. Return `false` from
   `InferMiddleware` to leave one out for a route, or give the route an explicit
-  `Security()`:
+  `Security()`. It receives the names in the table above (the
+  `openapi.Middleware*` constants), or the `Name` of a `MiddlewareDoc`:
 
   ```go
   openapi.Config{InferMiddleware: func(r *fiber.Route, name string) bool {
@@ -1001,8 +1046,9 @@ on a prefix that covers its path, documents itself:
   }}}))
   ```
 
-  A `MiddlewareDoc` can also add `Parameters`. `Middleware` holds at most 50
-  entries.
+  A `MiddlewareDoc` can also add `Parameters`. `Middleware` holds at most 47
+  entries (64 minus the 17 middleware recognized by default), and `New` panics
+  on more, or on an entry without a `Handler`.
 
 `DisableMiddlewareInference` turns all of this off.
 
@@ -1019,8 +1065,9 @@ on a prefix that covers its path, documents itself:
 - A literal `{` or `}` in a route is published percent-encoded.
 - A header parameter named `Accept`, `Content-Type` or `Authorization` is left
   out, as OpenAPI ignores those; media types and security schemes describe them.
-- A `querystring` parameter (3.2) must be the only one of its operation, and
-  `query` parameters cannot share an operation with it. In 3.2 the last
+- A `querystring` parameter (3.2) must be the only `querystring` parameter of
+  its operation, and `query` parameters cannot share an operation with it; path,
+  header and cookie parameters can. In 3.2 the last
   `querystring` parameter declared is kept, as a later declaration overrides an
   earlier one, and the other `querystring` and `query` ones are dropped without
   a warning; before 3.2 every `querystring` one is. A parameter without `In` is
@@ -1060,9 +1107,22 @@ on a prefix that covers its path, documents itself:
 - The document and the UI page carry an `ETag` and `Cache-Control: no-cache`, so
   clients revalidate and refetch only after a change.
 - Generating the document while routes are being registered is safe.
-- `New` panics on a `Servers` entry the specification rejects (a variable
-  without a `Default`, a `Default` outside its `Enum`, or an undeclared `{name}`
-  in the URL) and when `Path` equals `UIPath`.
+- `New` validates its config at startup and panics on:
+  - an `OpenAPIVersion` that is not a 3.0.x, 3.1.x or 3.2.x release;
+  - a `UI` other than `UISwagger`, `UIRedoc` or `UIScalar`;
+  - `Path` equal to `UIPath`, or an `OAuth2RedirectPath` equal to either;
+  - a `Servers` entry the specification rejects (a variable without a
+    `Default`, a `Default` outside its `Enum`, or an undeclared `{name}` in the
+    URL);
+  - an `Extensions` or `InfoExtensions` key that does not start with `x-`;
+  - a `Tag.Parent` that names no other tag of `Tags`;
+  - a nil key in `TypeSchemas`;
+  - more than 47 `Middleware` entries, or one without a `Handler`;
+  - a `KeyAuthLookup` whose `In` is not `header`, `query` or `cookie`, or a
+    `SessionLookup` whose `In` is not `cookie` or `header`, or either with an
+    empty `Name`;
+  - an invalid status or parameter in `Defaults`, `PathItems` or `Middleware`
+    (see [Validation](#validation)).
 - OpenAPI 3.0 allows no keys beside a `$ref`, so a described reference is
   written as `{"allOf": [{"$ref": …}], "description": …}` there.
 
@@ -1091,7 +1151,7 @@ on a prefix that covers its path, documents itself:
 | Contact | `*Contact` | `info.contact`. | `nil` |
 | License | `*License` | `info.license`. | `nil` |
 | TermsOfService | `string` | `info.termsOfService`. | `""` |
-| Servers | `[]Server` | Servers hosting the API, with optional `Variables`. | `nil` |
+| Servers | `[]Server` | Servers hosting the API, with optional `Variables` (`map[string]ServerVariable`, each with `Default`, `Description` and `Enum`). | `nil` |
 | Tags | `[]Tag` | Top-level tag definitions. | `nil` |
 | ExternalDocs | `*ExternalDocs` | `externalDocs`. | `nil` |
 | Summary | `string` | `info.summary` (3.1+). | `""` |
@@ -1102,7 +1162,7 @@ on a prefix that covers its path, documents itself:
 | DefaultConsumes | `string` | Media type of a request body that declares none. | `"application/json"` |
 | ErrorProduces | `string` | Media type of inferred error responses. | `"text/plain; charset=utf-8"`, or `"application/json"` when `ErrorSchema` is set |
 | ErrorSchema | `any` | Schema, or Go value, of those error responses. | `nil` |
-| DisableDefaultMediaTypes | `bool` | Leaves a response or body without a media type without content. | `false` |
+| DisableDefaultMediaTypes | `bool` | Leaves a response or body without a media type without content: an empty `DefaultProduces`, `DefaultConsumes` or `ErrorProduces` stays empty. Set `ErrorProduces` yourself for `ErrorSchema` to apply. | `false` |
 | DisableMiddlewareInference | `bool` | Stops documenting recognized middleware. | `false` |
 | DisableValidationResponses | `bool` | Stops documenting the `400` of a `StructValidator`. | `false` |
 | RequestIDHeader | `string` | Header the `requestid` middleware sets. | `"X-Request-ID"` |
@@ -1123,7 +1183,7 @@ on a prefix that covers its path, documents itself:
 | Defaults | `[]Defaults` | Tags, security, parameters and responses by path prefix. | `nil` |
 | UI | `UI` | `UISwagger`, `UIRedoc` or `UIScalar`. | `UISwagger` |
 | DisableUI | `bool` | Serves only the document. | `false` |
-| OAuth2RedirectPath | `string` | Route of Swagger UI's OAuth2 redirect page. | `""` |
+| OAuth2RedirectPath | `string` | Route of Swagger UI's OAuth2 redirect page; ignored for Redoc, Scalar or `DisableUI`. | `""` |
 | RedocBundleURL | `string` | Redoc script URL. | `"https://unpkg.com/redoc@2.5.0/bundles/redoc.standalone.js"` |
 | RedocBundleIntegrity | `string` | Integrity hash for `RedocBundleURL`. | the hash of the default bundle |
 | ScalarBundleURL | `string` | Scalar script URL. | `"https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.81.0/dist/browser/standalone.min.js"` |
@@ -1160,7 +1220,7 @@ var ConfigDefault = Config{
     Path:                       "/openapi.json",
     UIPath:                     "/swagger",
     OpenAPIVersion:             "3.1.0",
-    UI:                         openapi.UISwagger,
+    UI:                         UISwagger,
     SwaggerCSSURL:              "https://unpkg.com/swagger-ui-dist@5.32.6/swagger-ui.css",
     SwaggerBundleURL:           "https://unpkg.com/swagger-ui-dist@5.32.6/swagger-ui-bundle.js",
     SwaggerStandalonePresetURL: "https://unpkg.com/swagger-ui-dist@5.32.6/swagger-ui-standalone-preset.js",
@@ -1176,7 +1236,7 @@ var ConfigDefault = Config{
     IdempotencyKeyHeader:       "X-Idempotency-Key",
     ResponseTimeHeader:         "X-Response-Time",
     HealthcheckProduces:        "text/plain; charset=utf-8",
-    RateLimitHeaders: openapi.RateLimitHeaders{
+    RateLimitHeaders: RateLimitHeaders{
         Limit:     "X-RateLimit-Limit",
         Remaining: "X-RateLimit-Remaining",
         Reset:     "X-RateLimit-Reset",
@@ -1185,7 +1245,8 @@ var ConfigDefault = Config{
 ```
 
 A field left at its zero value falls back to its default, so an empty string
-never means "disable".
+never means "disable". The exception is `DisableDefaultMediaTypes`, which keeps
+an empty `DefaultProduces`, `DefaultConsumes` and `ErrorProduces` empty.
 
 A `SchemaRef` is emitted as a `$ref`, so define its target under `Components`.
 When both `Example` and `Examples` are given, `Examples` wins, as OpenAPI allows
@@ -1196,13 +1257,15 @@ only one.
 A Go value passed to `Accepts`, `Returns`, `Params` or any helper that takes a
 schema is reflected into a JSON Schema. `SchemaOf` exposes the same reflection,
 except that it inlines nested structs instead of referencing components and
-leaves pointer fields non-nullable. Given a struct:
+leaves pointer fields, and fields tagged `openapi:"nullable"`, non-nullable.
+Given a struct:
 
 ```go
 type User struct {
-    ID    int    `json:"id"`
-    Name  string `json:"name"`
-    Email string `json:"email" openapi:"format:email,description:User email address"`
+    ID        int       `json:"id"`
+    Name      string    `json:"name"`
+    Email     string    `json:"email" openapi:"format:email,description:User email address"`
+    CreatedAt time.Time `json:"created_at"`
 }
 ```
 
@@ -1249,7 +1312,8 @@ app.Use(openapi.New(openapi.Config{
 | `any` / `interface{}` | `{}` (accepts any value) |
 | `json.Number` | `number` (a string kind that marshals as a bare number) |
 | implements `json.Marshaler` | `{}` (custom output cannot be predicted) |
-| implements `encoding.TextMarshaler` | `string` |
+| implements `encoding.TextMarshaler` with a value receiver | `string` |
+| implements `encoding.TextMarshaler` with a pointer receiver only | `{}` (a value field may not use it) |
 
 Embedded structs are flattened into the parent with the conflict rules of
 `encoding/json`, and fields with no JSON representation are skipped. Where a
@@ -1275,7 +1339,7 @@ as `Items: []Item{}`; use a pointer field for a value that is meant to be `null`
 - **`openapi:"default:value"`** (converted to the field's type), **`openapi:"pattern:regex"`**,
   **`openapi:"title:text"`** and **`openapi:"multipleOf:n"`** set the keyword of the same name;
   **`openapi:"uniqueItems"`** marks a list whose items must differ; **`openapi:"nullable"`**
-  allows `null`
+  allows `null` (except in `SchemaOf`)
 - **`openapi:"x-name:value"`** adds an extension to the property; a value that is JSON
   (`5`, `true`, `[1,2]`, `{"a":1}`) is kept as such and anything else as text
 - **`openapi:"readOnly"`**, **`openapi:"writeOnly"`** and **`openapi:"deprecated"`**
@@ -1316,7 +1380,10 @@ rather than its shape.
 
 The tag's structure is followed: rules after `dive` apply to the elements, rules
 between `keys` and `endkeys` are skipped, and after `omitempty` the rules an
-empty value would break (`min`, `gte`, `gt`, `len`, `oneof`) are left out. A
+empty value would break are left out: `min`, `gte`, `gt`, `len`, `oneof`, `eq`,
+`port`, `startswith`, `endswith`, `contains` and every `pattern` rule but
+`ascii`. On a pointer field `omitempty` leaves every rule in, as the validator
+skips only a nil pointer. A
 `[]byte` gets base64 character counts, a number quoted with `json:",string"`
 gets no bounds, and a rule the schema cannot express is ignored.
 
